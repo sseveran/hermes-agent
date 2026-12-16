@@ -875,6 +875,27 @@ def _allowlisted(command: str) -> dict:
     return allowlisted_result(rule, "; ".join(text for _, text in findings))
 
 
+def _apply_github_policy(command: str, writes: list[str]) -> list[str]:
+    """``approvals.unattended_github`` (local patch): let allowed comments through, refuse code writes.
+    AIDEV-NOTE: local operator patch (poseidonresearch/code#3140), not upstream; see github_discussion."""
+    from approval.detection import github_discussion
+    owners, deny_code = github_discussion.load_policy()
+    if not owners and not deny_code:
+        return writes
+    from approval.detection import parser_budget
+    from approval.detection.remote_vcs import GH_API_WRITE_DESCRIPTION
+    from approval.detection.wrappers import hardline_detection_variants
+    try:
+        with parser_budget.parser_budget(command):
+            variants = list(dict.fromkeys([command, *hardline_detection_variants(command)]))
+    except (parser_budget.ParserBudgetExceeded, RecursionError):
+        return writes
+    clear, extra = github_discussion.review(GH_API_WRITE_DESCRIPTION in writes, owners, deny_code,
+                                            variants)
+    kept = [key for key in writes if not (clear and key == GH_API_WRITE_DESCRIPTION)]
+    return kept + [key for key in extra if key not in kept]
+
+
 def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
     """Deny-mode handling for one unattended context (cron / -q / webhook); None = allow."""
     if ctx.mode() != "deny":
@@ -894,7 +915,8 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
     # A person's own turn (attended, or -q) runs these unprompted; a turn Hermes started may not.
     if ctx.person_asked:
         return None
-    writes = [key for key in detect_remote_writes(command) if not _is_permanently_approved(key)]
+    writes = _apply_github_policy(command, detect_remote_writes(command))
+    writes = [key for key in writes if not _is_permanently_approved(key)]
     if not writes:
         return None
     description = "; ".join(writes)
